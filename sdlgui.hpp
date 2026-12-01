@@ -1131,6 +1131,25 @@ public:
 
     void closeAll();
     bool isMenuOpen() const { return openIdx_ >= 0; }
+    int  openMenuIndex() const { return openIdx_; }
+
+    //How long the pointer may stay outside the menu before it closes.
+    void setCloseDelay(int ms);
+    int  closeDelay() const { return closeDelayMs_; }
+    //Extra hover tolerance around the bar/dropdown (logical px).
+    void setHoverTolerance(int px);
+    int  hoverTolerance() const { return hoverTolerance_; }
+
+    //Used by Application while a menu is open.
+    bool inPointerSafeZone(int absX, int absY) const;
+    void notePointerInside();
+    void notePointerOutside();
+    void updateHoverState();
+
+    //Keyboard navigation inside the open dropdown.
+    void moveHover(int delta);       // Up = -1, Down = +1
+    void activateHovered();          // Enter: run the highlighted item
+    int  hoveredItem() const { return hoveredItem_; }
 
     std::function<void(int, int)> onItemSelected; // (menuIdx, itemIdx)
 
@@ -1172,6 +1191,10 @@ private:
     int hoveredTitle_ = -1;
     int hoveredItem_ = -1;
     bool switching_ = false; //true after opening via hover-on-another-title
+    bool outside_ = false;
+    Uint32 outsideSince_ = 0;
+    int closeDelayMs_ = 120;
+    int hoverTolerance_ = 8;
 
     Color bgColor_ = Color(50, 50, 50);
     Color textColor_ = Color::White;
@@ -1211,6 +1234,10 @@ public:
         return std::max(22, currentFont()->lineHeight() + 6);
     }
     int  contentHeight() const { return (int)items_.size() * itemHeight(); }
+
+    //Keyboard navigation while active.
+    void moveHover(int delta);
+    void activateHovered();
 
     int  preferredHeight(int width) const override
     {
@@ -1438,9 +1465,14 @@ public:
     bool isPopupOpen() const override { return expanded_; }
     void closePopup() override
     {
-        if (expanded_) { expanded_ = false; listH_ = 0; markDirty(); }
+        if (expanded_) { expanded_ = false; listH_ = 0; popupHover_ = -1; markDirty(); }
     }
     void renderPopupOverlay(SDL_Renderer* renderer, int offX, int offY) override;
+
+    //Keyboard navigation while the popup is open.
+    void movePopupHover(int delta);
+    void activatePopupHover();
+    int  popupHover() const { return popupHover_; }
 
     std::function<void(int)>    onItemSelected;
     std::function<void(const std::string&)> onTextChanged;
@@ -1457,6 +1489,7 @@ private:
     bool expanded_ = false;
     int listH_ = 0;
     bool focused_ = false;
+    int popupHover_ = -1;
     PasteFilter pasteFilter_;
     int popupItemHeight() const;
     Rect popupListRect() const;
@@ -2234,6 +2267,15 @@ public:
     void    setTabTraversal(bool enabled) { tabTraversal_ = enabled; }
     bool    tabTraversal() const { return tabTraversal_; }
 
+    //Close any open MenuBar dropdown in any window. Returns true if one was
+    //open. Useful for custom event loops that handle Esc themselves.
+    bool    closeOpenMenus();
+
+    //Menu keyboard handling (Esc closes, Up/Down move, Enter activates).
+    //Disable to let your own keybind system receive those keys instead.
+    void    setMenuKeyHandling(bool enabled) { menuKeyHandling_ = enabled; }
+    bool    menuKeyHandling() const { return menuKeyHandling_; }
+
     bool    isRunning() const { return running_; }
     bool    valid()     const { return initialized_; }
     Widget* focused()  const { return focused_; }
@@ -2249,6 +2291,7 @@ private:
     bool running_ = false;
     bool initialized_ = false;
     bool tabTraversal_ = false;
+    bool menuKeyHandling_ = true;
     int  targetFps_ = 60;
     float uiScale_ = 1.0f;
     bool touchMode_ = false;
@@ -3548,6 +3591,15 @@ void Widget::reparent(Widget* newParent)
 
 void Widget::setWindowRecursive(Window* w)
 {
+    //Register menu bars even when they are created detached and attached later.
+    if (auto* mb = dynamic_cast<MenuBar*>(this))
+    {
+        if (window_ && window_ != w && window_->menuBar_ == mb)
+            window_->menuBar_ = nullptr;
+        if (w)
+            w->menuBar_ = mb;
+    }
+
     window_ = w;
     for (auto& child : children_)
         child->setWindowRecursive(w);
@@ -3640,7 +3692,10 @@ MenuBar::MenuBar(Widget* parent)
     {
         int prevTitle = hoveredTitle_;
         int prevItem  = hoveredItem_;
-        hoveredTitle_ = titleAtX(e.x);
+
+        //Titles only respond on the menu bar row itself. Without this, moving
+        //horizontally inside a dropdown could match another title's x range.
+        hoveredTitle_ = (e.y >= 0 && e.y < height_) ? titleAtX(e.x) : -1;
 
         //if a menu is open and hovering over another title, switch
         if (openIdx_ >= 0 && hoveredTitle_ >= 0 && hoveredTitle_ != openIdx_)
@@ -3648,14 +3703,18 @@ MenuBar::MenuBar(Widget* parent)
             switchTo_(hoveredTitle_);
         }
 
-        //hover over dropdown items
+        //hover over dropdown items (must be inside both axes)
         if (openIdx_ >= 0)
         {
             Rect dr = dropdownRect();
-            int localY = e.y - (dr.y - absoluteY());
-            hoveredItem_ = (localY >= 0 && localY < dr.h)
+            int localX = e.x + absoluteX() - dr.x;
+            int localY = e.y + absoluteY() - dr.y;
+            hoveredItem_ = (localX >= 0 && localX < dr.w &&
+                            localY >= 0 && localY < dr.h)
                 ? localY / itemHeight()
                 : -1;
+            if (hoveredItem_ >= (int)menus_[openIdx_].items.size())
+                hoveredItem_ = -1;
         }
         else
         {
@@ -3710,7 +3769,10 @@ MenuBar::MenuBar(Widget* parent)
             if (t == openIdx_)
                 closeAll();
             else
+            {
                 openIdx_ = t;
+                outside_ = false;
+            }
             markDirty();
             return;
         }
@@ -3791,12 +3853,114 @@ void MenuBar::setAccentColor(Color color) { accentColor_ = color; markDirty(); }
 
 void MenuBar::closeAll()
 {
+    outside_ = false;
     if (openIdx_ >= 0)
     {
         openIdx_ = -1;
         hoveredItem_ = -1;
         markDirty();
     }
+}
+
+void MenuBar::setCloseDelay(int ms)
+{
+    if (ms < 0) ms = 0;
+    closeDelayMs_ = ms;
+}
+
+void MenuBar::setHoverTolerance(int px)
+{
+    if (px < 0) px = 0;
+    hoverTolerance_ = px;
+}
+
+bool MenuBar::inPointerSafeZone(int absX, int absY) const
+{
+    if (openIdx_ < 0) return false;
+
+    Rect bar = absoluteRect();
+    if (absX >= bar.x - hoverTolerance_ &&
+        absX <  bar.x + bar.w + hoverTolerance_ &&
+        absY >= bar.y - hoverTolerance_ &&
+        absY <  bar.y + bar.h + hoverTolerance_)
+        return true;
+
+    Rect dr = dropdownRect();
+    return absX >= dr.x - hoverTolerance_ &&
+           absX <  dr.x + dr.w + hoverTolerance_ &&
+           absY >= dr.y - hoverTolerance_ &&
+           absY <  dr.y + dr.h + hoverTolerance_;
+}
+
+void MenuBar::notePointerInside()
+{
+    outside_ = false;
+}
+
+void MenuBar::notePointerOutside()
+{
+    if (hoveredTitle_ != -1 || hoveredItem_ != -1)
+    {
+        hoveredTitle_ = -1;
+        hoveredItem_ = -1;
+        markDirty();
+    }
+
+    if (!outside_)
+    {
+        outside_ = true;
+        outsideSince_ = SDL_GetTicks();
+    }
+}
+
+void MenuBar::updateHoverState()
+{
+    if (openIdx_ < 0 || !outside_)
+        return;
+
+    if (SDL_GetTicks() - outsideSince_ >= (Uint32)closeDelayMs_)
+        closeAll();
+}
+
+void MenuBar::moveHover(int delta)
+{
+    if (openIdx_ < 0) return;
+
+    const auto& items = menus_[openIdx_].items;
+    int n = (int)items.size();
+    if (n == 0) return;
+
+    int idx = hoveredItem_;
+    for (int steps = 0; steps < n; ++steps)
+    {
+        idx += (delta > 0) ? 1 : -1;
+        if (idx < 0) idx += n;
+        if (idx >= n) idx -= n;
+        if (!items[idx].separator) break;
+    }
+
+    if (idx != hoveredItem_)
+    {
+        hoveredItem_ = idx;
+        markDirty();
+    }
+}
+
+void MenuBar::activateHovered()
+{
+    if (openIdx_ < 0) return;
+
+    if (hoveredItem_ >= 0 && hoveredItem_ < (int)menus_[openIdx_].items.size())
+    {
+        auto& item = menus_[openIdx_].items[hoveredItem_];
+        if (!item.separator && item.enabled)
+        {
+            if (item.onClick) item.onClick();
+            if (onItemSelected) onItemSelected(openIdx_, hoveredItem_);
+        }
+    }
+
+    closeAll();
 }
 
 int MenuBar::titleAtX(int localX) const
@@ -3855,6 +4019,7 @@ void MenuBar::switchTo_(int idx)
     openIdx_ = idx;
     hoveredItem_ = -1;
     switching_ = true;
+    outside_ = false;
     markDirty();
 }
 
@@ -6201,6 +6366,40 @@ void ContextMenu::dismiss()
     markDirty();
 }
 
+void ContextMenu::moveHover(int delta)
+{
+    if (!active_ || items_.empty()) return;
+
+    int n = (int)items_.size();
+    int idx = hoveredIdx_;
+    for (int steps = 0; steps < n; ++steps)
+    {
+        idx += (delta > 0) ? 1 : -1;
+        if (idx < 0) idx += n;
+        if (idx >= n) idx -= n;
+        if (!items_[idx].separator) break;
+    }
+
+    if (idx != hoveredIdx_)
+    {
+        hoveredIdx_ = idx;
+        markDirty();
+    }
+}
+
+void ContextMenu::activateHovered()
+{
+    if (!active_) return;
+
+    if (hoveredIdx_ >= 0 && hoveredIdx_ < (int)items_.size())
+    {
+        auto& item = items_[hoveredIdx_];
+        if (!item.separator && item.enabled && item.onClick)
+            item.onClick();
+    }
+    dismiss();
+}
+
 void ContextMenu::onRender(SDL_Renderer* renderer)
 {
     if (!active_ || !visible_) return;
@@ -6556,7 +6755,7 @@ ComboBox::ComboBox(Widget* parent)
     height_ = 24;
     focusable_ = true;
     onFocus = [this]() { focused_ = true; markDirty(); };
-    onBlur  = [this]() { focused_ = false; if (expanded_) { expanded_ = false; listH_ = 0; } markDirty(); };
+    onBlur  = [this]() { focused_ = false; if (expanded_) { expanded_ = false; listH_ = 0; popupHover_ = -1; } markDirty(); };
 
     onMouseDown = [this](MouseEvent& e)
     {
@@ -6564,8 +6763,16 @@ ComboBox::ComboBox(Widget* parent)
         if (e.x >= btnX)
         {
             expanded_ = !expanded_;
-            if (expanded_) listH_ = (int)items_.size() * popupItemHeight();
-            else           listH_ = 0;
+            if (expanded_)
+            {
+                listH_ = (int)items_.size() * popupItemHeight();
+                popupHover_ = selected_;
+            }
+            else
+            {
+                listH_ = 0;
+                popupHover_ = -1;
+            }
             markDirty();
             return;
         }
@@ -6586,6 +6793,7 @@ ComboBox::ComboBox(Widget* parent)
                     cursorPos_ = (int)text_.size();
                     expanded_ = false;
                     listH_ = 0;
+                    popupHover_ = -1;
                     if (onItemSelected) onItemSelected(idx);
                 }
                 markDirty();
@@ -6644,6 +6852,41 @@ void ComboBox::setText(const std::string& text) { text_ = text; cursorPos_ = (in
 void ComboBox::setPasteFilter(PasteFilter filter)
 {
     pasteFilter_ = std::move(filter);
+}
+
+void ComboBox::movePopupHover(int delta)
+{
+    if (!expanded_ || items_.empty()) return;
+
+    int n = (int)items_.size();
+    int idx = ((popupHover_ + delta) % n + n) % n;
+    if (idx != popupHover_)
+    {
+        popupHover_ = idx;
+        markDirty();
+    }
+}
+
+void ComboBox::activatePopupHover()
+{
+    if (!expanded_) return;
+
+    int idx = popupHover_;
+    if (idx < 0)
+        idx = selected_;
+
+    if (idx >= 0 && idx < (int)items_.size())
+    {
+        selected_ = idx;
+        text_ = items_[idx];
+        cursorPos_ = (int)text_.size();
+        if (onItemSelected) onItemSelected(idx);
+    }
+
+    expanded_ = false;
+    listH_ = 0;
+    popupHover_ = -1;
+    markDirty();
 }
 
 void ComboBox::insertText(const std::string& text)
@@ -6807,7 +7050,7 @@ void ComboBox::renderPopupOverlay(SDL_Renderer* renderer, int offX, int offY)
     for (int i = 0; i < (int)items_.size(); i++)
     {
         int iy = ly + i * ih;
-        if (i == selected_)
+        if (i == selected_ || i == popupHover_)
         {
             SDL_SetRenderDrawColor(renderer, selectionColor_.r, selectionColor_.g,
                                    selectionColor_.b, selectionColor_.a);
@@ -11400,6 +11643,10 @@ void Application::processEvents()
     while (SDL_PollEvent(&ev))
         processEvent(ev);
     updateTouch();
+
+    for (auto& win : windows_)
+        if (win->menuBar_)
+            win->menuBar_->updateHoverState();
 }
 
 void Application::processEvent(const SDL_Event& ev)
@@ -12479,8 +12726,15 @@ void Application::handleMouseEvent(const SDL_Event& ev)
     if (win->menuBar_ && win->menuBar_->isMenuOpen() &&
         (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP || ev.type == SDL_EVENT_MOUSE_MOTION))
     {
-        if (win->menuBar_->hitTest(mx, my))
+        bool strict = win->menuBar_->hitTest(mx, my);
+        bool hoverInside = strict ||
+            (ev.type == SDL_EVENT_MOUSE_MOTION &&
+             win->menuBar_->inPointerSafeZone(mx, my));
+
+        if (hoverInside)
         {
+            win->menuBar_->notePointerInside();
+
             MouseEvent me;
             me.x       = mx - win->menuBar_->absoluteX();
             me.y       = my - win->menuBar_->absoluteY();
@@ -12498,8 +12752,16 @@ void Application::handleMouseEvent(const SDL_Event& ev)
                 win->menuBar_->onMouseUp(me);
             return;
         }
+
+        if (ev.type == SDL_EVENT_MOUSE_MOTION)
+        {
+            //Sparse sampling can momentarily leave the menu; close only if
+            //the pointer stays outside for closeDelay().
+            win->menuBar_->notePointerOutside();
+        }
         else
         {
+            //A real click outside closes immediately.
             win->menuBar_->closeAll();
         }
     }
@@ -12631,6 +12893,71 @@ static void collectFocusable(Widget* w, std::vector<Widget*>& out)
         collectFocusable(child.get(), out);
 }
 
+static bool closeOpenMenuBars(Widget* w)
+{
+    if (!w) return false;
+
+    bool closed = false;
+    if (auto* mb = dynamic_cast<MenuBar*>(w))
+    {
+        if (mb->isMenuOpen())
+        {
+            mb->closeAll();
+            closed = true;
+        }
+    }
+    for (auto& child : w->children())
+        if (closeOpenMenuBars(child.get()))
+            closed = true;
+    return closed;
+}
+
+static MenuBar* findOpenMenuBarIn(Widget* w)
+{
+    if (!w) return nullptr;
+
+    if (auto* mb = dynamic_cast<MenuBar*>(w))
+        if (mb->isMenuOpen())
+            return mb;
+
+    for (auto& child : w->children())
+        if (MenuBar* r = findOpenMenuBarIn(child.get()))
+            return r;
+    return nullptr;
+}
+
+bool Application::closeOpenMenus()
+{
+    bool closed = false;
+    for (auto& w : windows_)
+    {
+        if (w->menuBar_ && w->menuBar_->isMenuOpen())
+        {
+            w->menuBar_->closeAll();
+            closed = true;
+        }
+        if (closeOpenMenuBars(w->root_.get()))
+            closed = true;
+    }
+    return closed;
+}
+
+static bool closeOpenPopupWidgets(Widget* w)
+{
+    if (!w) return false;
+
+    bool closed = false;
+    if (w->isPopupOpen())
+    {
+        w->closePopup();
+        closed = true;
+    }
+    for (auto& child : w->children())
+        if (closeOpenPopupWidgets(child.get()))
+            closed = true;
+    return closed;
+}
+
 void Application::handleKeyEvent(const SDL_Event& ev)
 {
     Window* win = findWindowByID(ev.key.windowID);
@@ -12700,21 +13027,92 @@ void Application::handleKeyEvent(const SDL_Event& ev)
         return;
     }
 
-    if (win && win->contextMenu_ && win->contextMenu_->isActive())
+    if (menuKeyHandling_ && win && win->contextMenu_ && win->contextMenu_->isActive())
     {
-        if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_ESCAPE)
+        if (ev.type == SDL_EVENT_KEY_DOWN)
         {
-            win->contextMenu_->dismiss();
-            win->requestRedraw();
+            SDL_Keycode k = ev.key.key;
+            if (k == SDLK_ESCAPE)
+            {
+                win->contextMenu_->dismiss();
+                win->requestRedraw();
+            }
+            else if (k == SDLK_UP)
+            {
+                win->contextMenu_->moveHover(-1);
+            }
+            else if (k == SDLK_DOWN)
+            {
+                win->contextMenu_->moveHover(1);
+            }
+            else if (k == SDLK_RETURN || k == SDLK_KP_ENTER)
+            {
+                win->contextMenu_->activateHovered();
+                win->requestRedraw();
+            }
         }
         return;
     }
 
-    if (win && win->menuBar_ && win->menuBar_->isMenuOpen())
+    //Menu bar is not a focusable widget and may be open in a window that is
+    //not the one SDL reports for this key event, so close any open menu. The
+    //tree walk also covers menu bars that were attached after construction.
+    //Esc likewise closes open DropDown/ComboBox popups.
+    if (menuKeyHandling_ && ev.type == SDL_EVENT_KEY_DOWN &&
+        ev.key.key == SDLK_ESCAPE)
     {
-        if (ev.type == SDL_EVENT_KEY_DOWN && ev.key.key == SDLK_ESCAPE)
-            win->menuBar_->closeAll();
-        return;
+        bool closed = closeOpenMenus();
+        for (auto& w : windows_)
+            if (closeOpenPopupWidgets(w->root_.get()))
+                closed = true;
+        if (closed)
+            return;
+    }
+
+    //Keyboard navigation for an open MenuBar dropdown. The menu stays modal
+    //to other keys so typing does not leak into the widget underneath.
+    //setMenuKeyHandling(false) disables this and lets keys pass through.
+    if (menuKeyHandling_ && ev.type == SDL_EVENT_KEY_DOWN)
+    {
+        MenuBar* mb = nullptr;
+        if (win && win->menuBar_ && win->menuBar_->isMenuOpen())
+            mb = win->menuBar_;
+        if (!mb && win)
+            mb = findOpenMenuBarIn(&win->root());
+        if (!mb)
+        {
+            for (auto& w : windows_)
+            {
+                if (w->menuBar_ && w->menuBar_->isMenuOpen())
+                {
+                    mb = w->menuBar_;
+                    break;
+                }
+                mb = findOpenMenuBarIn(w->root_.get());
+                if (mb) break;
+            }
+        }
+
+        if (mb)
+        {
+            SDL_Keycode k = ev.key.key;
+            if (k == SDLK_UP)
+            {
+                mb->moveHover(-1);
+                return;
+            }
+            if (k == SDLK_DOWN)
+            {
+                mb->moveHover(1);
+                return;
+            }
+            if (k == SDLK_RETURN || k == SDLK_KP_ENTER)
+            {
+                mb->activateHovered();
+                return;
+            }
+            return;
+        }
     }
 
     //Tab / Shift+Tab focus traversal (opt-in).
@@ -12930,6 +13328,18 @@ void Application::handleKeyEvent(const SDL_Event& ev)
         {
             SDL_Keycode k = ev.key.key;
             bool ctrl = (ev.key.mod & SDL_KMOD_CTRL) != 0;
+
+            //Keyboard navigation inside the open popup takes precedence.
+            if (menuKeyHandling_ && cb->isPopupOpen() && !ctrl)
+            {
+                if (k == SDLK_UP)        { cb->movePopupHover(-1); return; }
+                if (k == SDLK_DOWN)      { cb->movePopupHover(1);  return; }
+                if (k == SDLK_RETURN || k == SDLK_KP_ENTER)
+                {
+                    cb->activatePopupHover();
+                    return;
+                }
+            }
 
             if (!ctrl)
             {

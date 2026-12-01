@@ -607,6 +607,8 @@ app.run();  // Blocks until quit
 | `isRunning()` | `bool` | Check if event loop is active |
 | `processEvents()` | `void` | Pump one frame of events (non-blocking) |
 | `setFocus(Widget*)` | `void` | Set keyboard focus to a widget |
+| `closeOpenMenus()` | `bool` | Close every open MenuBar dropdown; true if one was open |
+| `setMenuKeyHandling(bool)` / `menuKeyHandling()` | `void` / `bool` | Enable/disable Esc/Enter/arrow handling for menus (default on) |
 | `focused()` | `Widget*` | Get the currently focused widget |
 | `valid()` | `bool` | Whether `SDL_Init` succeeded |
 | `setFPS(fps)` | `void` | Set target FPS (0 = unlimited, default 60) |
@@ -652,7 +654,11 @@ The library records the pre-keyboard area height (and resets it on width/rotatio
 - Button: `Enter` / `Space` activates; CheckBox: `Enter` / `Space` toggles
 - ListBox: `Up` / `Down` changes the selected item
 - Slider: `Left` / `Right` steps the value; `Home` / `End` jumps to min/max
-- `Esc` closes the context menu / menu bar dropdown and dismisses message boxes; `Enter` accepts the default message box button
+- `Esc` closes the context menu, menu bar dropdown, open DropDown/ComboBox popups and dismisses message boxes; `Enter` accepts the default message box button
+- Menu bar dropdown: `Up` / `Down` move the highlight, `Enter` runs the highlighted item, `Esc` closes without activating
+- ContextMenu: `Up` / `Down` move, `Enter` runs the highlighted item, `Esc` dismisses
+- ComboBox popup: `Up` / `Down` move, `Enter` picks the highlighted item, `Esc` closes without changing the text
+- All of the above menu/popup key handling can be disabled with `app.setMenuKeyHandling(false)`; the keys then pass through to your own keybind system, and only the mouse operates menus
 
 #### ListBox
 
@@ -741,7 +747,7 @@ cb->onItemSelected = [](int index) { /* ... */ };
 cb->onTextChanged  = [](const std::string& text) { /* ... */ };
 ```
 
-The text area is editable: typing, Backspace/Delete, Left/Right/Home/End and Ctrl+V work while focused. Clicking inside the text area places the caret at the clicked column. Opening the dropdown and clicking outside closes it automatically.
+The text area is editable: typing, Backspace/Delete, Left/Right/Home/End and Ctrl+V work while focused. Clicking inside the text area places the caret at the clicked column. Opening the dropdown and clicking outside closes it automatically. While the popup is open, `Up` / `Down` move the highlight, `Enter` picks the highlighted item and `Esc` closes without changing the text.
 
 | Method | Returns | Description |
 |--------|---------|-------------|
@@ -807,12 +813,17 @@ mb->addItem(edit, "Redo",   []() { /* ... */ }, "Ctrl+Shift+Z");
 | `clearMenu(menuIdx)` | `void` | Remove all items from a menu |
 | `clearAll()` | `void` | Remove all menus |
 | `closeAll()` | `void` | Close any open dropdown |
+| `setCloseDelay(ms)` | `void` | Hover-out delay before closing (default 120) |
+| `setHoverTolerance(px)` | `void` | Extra hover margin around bar/dropdown (default 8) |
+| `openMenuIndex()` | `int` | Index of the open menu, or -1 |
 | `onItemSelected` | callback | Fired when any item is clicked `(menuIdx, itemIdx)` |
 
 **Behavior:**
 - Click a menu title to open its dropdown; click another title to switch.
-- Hover over a title when a menu is open auto-switches to that menu.
-- Click outside the dropdown (or click an item) to close.
+- Only hovering the menu bar row can switch menus; moving horizontally inside a dropdown never switches.
+- Move outside the bar/dropdown area: the menu closes after `setCloseDelay()` ms, so sparse/fast mouse sampling does not close it instantly. Re-entering cancels the close.
+- Click outside, click an item, or press `Esc` closes immediately.
+- `Up` / `Down` move the highlight; `Enter` runs the highlighted item and closes.
 - Keyboard shortcut hints are right-aligned in the dropdown.
 - Default height is 24px.
 
@@ -2091,6 +2102,8 @@ app.run();  // 阻塞至退出
 | `isRunning()` | `bool` | 检查事件循环是否运行中 |
 | `processEvents()` | `void` | 泵送一帧事件（非阻塞） |
 | `setFocus(Widget*)` | `void` | 设置键盘焦点到指定控件 |
+| `closeOpenMenus()` | `bool` | 关闭所有已展开的 MenuBar 下拉；有展开时返回 true |
+| `setMenuKeyHandling(bool)` / `menuKeyHandling()` | `void` / `bool` | 开关菜单的 Esc/Enter/方向键处理（默认开启） |
 | `focused()` | `Widget*` | 获取当前焦点控件 |
 | `valid()` | `bool` | `SDL_Init` 是否成功 |
 | `setFPS(fps)` | `void` | 设置目标帧率（0 = 不限，默认 60） |
@@ -2136,7 +2149,11 @@ Android 15+ 强制 edge-to-edge 时 IME inset 包含导航栏；`setKeyboardInse
 - Button：`Enter` / `Space` 触发；CheckBox：`Enter` / `Space` 切换
 - ListBox：`Up` / `Down` 改变选中项
 - Slider：`Left` / `Right` 步进；`Home` / `End` 跳到最小/最大
-- `Esc` 关闭右键菜单 / 菜单栏下拉，并关闭消息框；`Enter` 接受消息框默认按钮
+- `Esc` 关闭右键菜单、菜单栏下拉、已展开的 DropDown/ComboBox，并关闭消息框；`Enter` 接受消息框默认按钮
+- 菜单栏下拉：`Up` / `Down` 移动高亮，`Enter` 执行高亮项，`Esc` 关闭且不激活
+- 右键菜单：`Up` / `Down` 移动，`Enter` 执行高亮项，`Esc` 关闭
+- ComboBox 弹层：`Up` / `Down` 移动，`Enter` 选中高亮项，`Esc` 关闭且不改变文本
+- 上述菜单/弹层键盘处理可用 `app.setMenuKeyHandling(false)` 关闭；关闭后按键会透传给应用自己的键位系统，菜单只由鼠标操作
 
 #### ListBox（列表框）
 
@@ -2224,7 +2241,7 @@ cb->setSelectedIndex(0);
 cb->onTextChanged = [](const std::string& text) { /* ... */ };
 ```
 
-文本区可编辑：输入、退格/Delete、左右/Home/End、Ctrl+V 均可用；点击文本区会按列定位光标。下拉展开后点击外部会自动收起。
+文本区可编辑：输入、退格/Delete、左右/Home/End、Ctrl+V 均可用；点击文本区会按列定位光标。下拉展开后点击外部会自动收起。弹层展开时 `Up` / `Down` 移动高亮，`Enter` 选中高亮项，`Esc` 关闭且不改变文本。
 
 | 方法 | 返回 | 说明 |
 |------|------|------|
@@ -2290,12 +2307,17 @@ mb->addItem(edit, "重做",   []() { /* ... */ }, "Ctrl+Shift+Z");
 | `clearMenu(menuIdx)` | `void` | 清空指定菜单的所有项目 |
 | `clearAll()` | `void` | 删除所有菜单 |
 | `closeAll()` | `void` | 关闭已打开的下拉菜单 |
+| `setCloseDelay(ms)` | `void` | 鼠标移出后延迟关闭（默认 120） |
+| `setHoverTolerance(px)` | `void` | 菜单栏/下拉菜单外的额外悬停容差（默认 8） |
+| `openMenuIndex()` | `int` | 当前展开的菜单索引，-1 表示无 |
 | `onItemSelected` | 回调 | 任意条目被点击时触发 `(menuIdx, itemIdx)` |
 
 **行为说明：**
 - 点击菜单标题展开下拉菜单；点击另一个标题自动切换。
-- 菜单打开时，悬停到另一个标题自动切换。
-- 点击菜单项或在下拉菜单外点击自动关闭。
+- 只有鼠标在菜单栏这一行时才会触发标题切换；在下拉菜单内横向移动不会误切换。
+- 移出菜单栏/下拉菜单后延迟 `setCloseDelay()` 毫秒关闭，避免快速移动时稀疏采样导致的瞬间误关闭；重新进入会取消关闭。
+- 点击外部、点击菜单项或按 `Esc` 会立即关闭。
+- `Up` / `Down` 移动高亮；`Enter` 执行高亮项并关闭。
 - 快捷键提示在下拉菜单中右对齐。
 - 默认高度 24px。
 
